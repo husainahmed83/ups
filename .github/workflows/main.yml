@@ -1,0 +1,42 @@
+name: Deploy to GCP
+
+on:
+  push:
+    branches:
+      - dev
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v3
+
+      - name: Setup SSH Key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.GCE_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H ${{ secrets.GCE_HOST_DEV }} >> ~/.ssh/known_hosts
+
+      - name: Deploy to GCE
+        run: |
+          ssh ${{ secrets.GCE_USER_DEV }}@${{ secrets.GCE_HOST_DEV }} << 'EOF'
+            cd /var/www/html/ups-web
+            echo "✅ Current Directory: $(pwd)"
+            git remote set-url origin git@github.com:Nyx-Wolves/ups-web.git
+
+            # Test SSH connection to GitHub (optional)
+            git remote -v
+
+            echo "🔄 Pulling latest code from GitHub..."
+            git pull origin dev || { echo "❌ Git pull failed!"; exit 1; }
+            echo "📦 Updating Composer lock file..."
+            sudo composer update --lock || { echo "❌ Composer update --lock failed!"; exit 1; }
+            echo "📦 Installing dependencies..."
+            sudo composer install --no-interaction || { echo "❌ Composer install failed!"; exit 1; }
+            echo "🔄 Restarting Nginx..."
+            sudo systemctl restart nginx || { echo "❌ Failed to restart Nginx!"; exit 1; }
+            echo "✅ Deployment completed successfully!"
+          EOF

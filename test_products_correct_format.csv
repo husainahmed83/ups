@@ -1,0 +1,4 @@
+SKU/PART NUMBER,Product Name,DESCRIPTION,CATEGORY,SUB CATEGORY,PICUTURE LINK,LENGTH (M),WIDTH (CM),SQM (M),COST ESTIMATION IN SAR,UNSPSC CODE,UOM,BASE PRICE,ASSET OWN BY,ASSET CLASSIFICATION
+LAPTOP-NEW-001,Dell Laptop New,15-inch business laptop with new format,Electronics,Computers,,0.35,25,0.0875,2500.00,43211501,PCS,3000.00,ACME Corporation,IT Equipment
+MOUSE-NEW-001,Wireless Mouse New,Optical wireless mouse with new format,Electronics,Accessories,,0.12,6,0.0072,25.00,43211502,PCS,35.00,ACME Corporation,IT Equipment
+KEYBOARD-NEW-001,Mechanical Keyboard New,RGB mechanical keyboard with new format,Electronics,Accessories,,0.45,15,0.0675,150.00,43211502,PCS,200.00,ACME Corporation,IT Equipment

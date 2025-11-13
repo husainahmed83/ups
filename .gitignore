@@ -1,0 +1,40 @@
+# Ignore logs directory and all its contents
+application/logs/
+application/cache/*
+
+# Ignore specific config files (optional, if you don't want to share them)
+application/config/config.php
+application/config/database.php
+
+# Ignore everything in the vendor directory and its subfolders
+vendor/
+
+# Ignore uploads directory and all its contents
+uploads/
+
+# Ignore Composer lock file (optional, if you want flexibility in dependency versions)
+composer.lock
+
+# Ignore environment configuration file
+.env
+.htaccess
+
+# Ignore IDE/editor-specific files
+*.sublime-workspace
+*.sublime-project
+.idea/
+.vscode/
+
+# Ignore system files
+.DS_Store
+Thumbs.db
+
+# Ignore GitHub Actions workflow (specific to your setup)
+.github/workflows/mail.yml
+.github/workflows/sonarqube.yml
+  
+sonar-project.propertiesapplication/config/database.php
+application/core/MY_Config.php
+
+application/config/database.php
+application/core/MY_Config.php

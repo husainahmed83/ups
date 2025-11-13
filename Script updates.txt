@@ -1,0 +1,61 @@
+Updates
+
+Version 3.1 - 09-12-2023
+**** New Features ****
+- Add new module "User Management" including :
+	* Add/Edit user
+	* Activate/disable user
+	* Manage user roles & permissions
+	* Manage warehouses accesses
+	* Manage user accesses by application module. 
+
+- Add new interface for Admin users
+
+**** Bug Fixes: ****
+- fix the error in number formatting
+- perform the code by adding saving operation in "General Settings" page
+- perform the code by adding saving operation in "Warehouse Settings" page
+- fix the picture size in "Products" list
+
+
+
+
+Version 2.3 - 11-04-2023
+
+**** New features :****
+- Add Google Recaptcha to login page.
+- Remove Image Captcha from login form as some users face problems in managing it.
+- Bug fixed : Date format in database.
+- Bug fixed : Image upload
+
+Version 2.2 - 07-03-2023
+
+**** New features :****
+- Add Image Captcha to maintain login security.
+
+Version 2.1 - 03-02-2023
+
+**** New features :****
+- Add QR code for products
+- Add settings page for product QR Codes
+- Add product pictures
+- Add Logo and favicon for application 
+- Enhance login security by adding Captcha
+ 
+**** Bug Fixes: ****
+- Fixing the error that occurred when no product is available.
+- Solve the redirect to the 404 page by clicking on the menus "Warehouse Settings" and "Company Settings"
+- Fixing the error returned when displaying test barcode in Settings page
+- Displaying language flags in top header
+- Customizing and adding settings pages for application logo and favicon
+- Fixing the Date mismatch error when importing "physical_inventories" table to database.
+
+Version 1.2 - 17-12-2022 
+
+- Upgrade the script from php 7.4 to php 8.0.2
+- Update code to resolve the error of the number format when there is no decimal digits provided 
+( the decimal digits will be automatically 0).
+- Update warehouse settings page. Validation of returned data.
+- Disable edit or activate/deactivate products from other warehouses.
+
+// --- product qty : 3195874

@@ -1,0 +1,715 @@
+<?php
+defined('BASEPATH') or exit('No direct script access allowed');
+
+use Illuminate\Support\Collection;
+use Google\Cloud\Storage\StorageClient;
+
+class BulkImport extends CI_Controller
+{
+
+    function __construct()
+    {
+        parent::__construct();
+        $this->load->helper(['form', 'url']);
+        $this->load->database();
+        $this->load->library(['form_validation', 'session', 'upload']);
+        $this->load->model(['users_model', 'global_model']);
+        $this->lang->load('info', 'english');
+
+        date_default_timezone_set('Asia/Kolkata');
+    }
+
+    // load view
+    public function bulk_upload()
+    {
+        $data['customers'] = $this->users_model->get_customers_of_warehouse();
+        $this->load->view('products/bulkUpload', $data);
+    }
+
+    // STEP 1: Upload CSV and trigger background import
+    public function upload_csv()
+    {
+        if (empty($_FILES['uploadcsvpro']['name'])) {
+            echo "No file selected.";
+            return;
+        }
+
+        // Create upload directory if it doesn't exist
+        $uploadDir = FCPATH . 'uploads/imports/';
+        if (!is_dir($uploadDir) && !mkdir($uploadDir, 0777, true)) {
+            echo "Failed to create upload directory.";
+            return;
+        }
+
+        $this->db->where('is_moved', 1)->delete('products_csv');
+        $deleted = $this->db->affected_rows();
+
+        log_message('info', "Deleted $deleted rows from products_csv where is_moved = 1");
+
+        // Sanitize filename and define full path
+        $originalName = basename($_FILES['uploadcsvpro']['name']);
+        $timestampedName = time() . '_' . preg_replace('/[^A-Za-z0-9_\-\.]/', '_', $originalName);
+        $targetFile = $uploadDir . $timestampedName;
+
+        if (!move_uploaded_file($_FILES['uploadcsvpro']['tmp_name'], $targetFile)) {
+            echo "Failed to upload file.";
+            return;
+        }
+
+        // Normalize and escape path
+        $filePath = str_replace("\\", "/", $targetFile);
+        $filePath = addslashes($filePath); // escape single quotes etc.
+
+        // Clean en-dash/em-dash characters from file (optional but useful)
+        file_put_contents($filePath, str_replace(['–', '—', ' – ', ' — '], '-', file_get_contents($filePath)));
+        file_put_contents($filePath, mb_convert_encoding(file_get_contents($filePath), 'UTF-8', 'auto'));
+
+        // Set SQL mode off to avoid strict issues
+        $this->db->query("SET SESSION sql_mode=''");
+
+        // Load CSV into products_csv table
+        $sql = "
+        LOAD DATA LOCAL INFILE '{$filePath}'
+        INTO TABLE products_csv
+        CHARACTER SET utf8mb4
+        FIELDS TERMINATED BY ',' 
+        ENCLOSED BY '\"'
+        LINES TERMINATED BY '\\n'
+        IGNORE 1 LINES
+        (
+            sku_part_number,
+            product_barcode,
+            department,
+            description,
+            qty,
+            category,
+            sub_category,
+            project_name,
+            pallet,
+            asset_location,
+            asset_own_by,
+            ownership,
+            shipper,
+            inbound_wh_ups_date,
+            inbound_trailer_trip_no,
+            trip_day,
+            awb_no,
+            uom,
+            item_condition,
+            length_m,
+            width_cm,
+            sqm_m,
+            po_no,
+            original_delivery_date,
+            ups_cost_estimation_sar,
+            customer_cost_estimation_sar,
+            remark,
+            product_picture,
+            custom_label1,
+            custom_value1,
+            custom_label2,
+            custom_value2,
+            custom_label3,
+            custom_value3,
+            custom_label4,
+            custom_value4,
+            custom_label5,
+            custom_value5
+        )";
+
+        try {
+            $this->db->query($sql);
+        } catch (Exception $e) {
+            log_message('error', 'CSV Import Failed: ' . $e->getMessage());
+            echo "CSV Import Failed.";
+            return;
+        }
+
+        // Assign warehouse/client IDs
+        $warehouse_id = (int) $this->session->userdata('warehouseid');
+        $client_id = (int) $this->global_model->sanitizeString($this->input->post('customer_id'));
+
+        $this->db->query("UPDATE products_csv SET warehouse_id = {$warehouse_id}, client_id = {$client_id}");
+
+        if (file_exists($targetFile)) {
+            unlink($targetFile);
+        }
+
+        // delete duplicate data before upload
+        $this->deleteDuplicateCsvProducts();
+
+        $this->move_data_to_products_table($client_id);
+    }
+
+    private function free_up_db_results($mysqli)
+    {
+        // Loop through all pending result sets and free them
+        while (mysqli_more_results($mysqli)) {
+            mysqli_next_result($mysqli);
+            if ($result = mysqli_store_result($mysqli)) {
+                mysqli_free_result($result);
+            }
+        }
+    }
+
+    public function move_data_to_products_table($client_id)
+    {
+        ini_set('max_execution_time', -1);
+        ini_set('memory_limit', '8192M');
+
+        $batchSize = 50000;
+        $warehouse_id = (int) $this->session->userdata('warehouseid');
+
+        while (true) {
+            // Always fetch fresh batch of unmoved data 
+            $queryData = $this->db->query("CALL GetProductsCsvBatch($client_id, $warehouse_id, $batchSize, 0)");
+            $csvData = collect($queryData->result());
+            $mysqli = $this->db->conn_id;
+            $this->free_up_db_results($mysqli);
+
+            if (empty($csvData)) {
+                break; // no more rows to process
+            }
+
+            $this->_processCsvChunk($csvData);
+        }
+
+        echo "Data migration completed successfully.";
+    }
+
+    private function _processCsvChunk($csvData)
+    {
+        $newCategoryData = collect();
+        $newSubCategoryData = collect();
+        $newDepartmentData = collect();
+        $newMeasureUnitData = collect();
+
+        $oldCategoryData = collect($this->global_model->RetreiveData('product_categories'));
+        $oldSubCategoryData = collect($this->global_model->RetreiveData('product_sub_categories'));
+        $oldDepartmentData = collect($this->global_model->RetreiveData('department'));
+        $oldMeasureUnitData = collect($this->global_model->RetreiveData('measuring_units'));
+
+        $updatedData = [];
+        $tempCsvTblId = [];
+
+        foreach ($csvData as $key) {
+
+            $catname = $key->category;
+            $subcatname = $key->sub_category;
+            $departname = $key->department;
+            $unitname = $key->uom;
+
+            // ==================== CATEGORY ====================
+            $checkCategory = $oldCategoryData->where('category_name', $catname)->first();
+            $checkNewCategor = $newCategoryData->where('category', $catname)->first();
+
+            if (!empty($checkCategory)) {
+                $catId = $checkCategory->category_id;
+            } else if (!empty($checkNewCategor)) {
+                $catId = $checkNewCategor['id'];
+            } else {
+                if (!empty($catname)) {
+                    // Insert new category
+                    $this->db->insert('product_categories', ['category_name' => $catname]);
+                    $catId = $this->db->insert_id();
+                    $catData['id'] = $catId;
+                    $catData['category'] = $catname;
+                    $newCategoryData->push($catData);
+                }
+            }
+            // ==================== END CATEGORY =======================
+            // ==================== SUBCATEGORY ========================
+            $checkSubCategory = $oldSubCategoryData->where('sub_category_name', $subcatname)->first();
+            $checkNewSubCategor = $newSubCategoryData->where('sub_category', $subcatname)->first();
+
+            if (!empty($checkSubCategory)) {
+                $subcatId = $checkSubCategory->sub_category_id;
+            } else if (!empty($checkNewSubCategor)) {
+                $subcatId = $checkNewSubCategor['id'];
+            } else {
+                if (!empty($subcatname)) {
+                    // Insert new sub category
+                    $this->db->insert('product_sub_categories', ['sub_category_name' => $subcatname, 'category_id' => $catId]);
+                    $subcatId = $this->db->insert_id();
+                    $subcatData['id'] = $subcatId;
+                    $subcatData['sub_category'] = $subcatname;
+                    $newSubCategoryData->push($subcatData);
+                }
+            }
+            // ==================== END SUBCATEGORY ====================
+            // ==================== DEPARTMENT =========================
+            $checkDepartment = $oldDepartmentData->where('department_name', $departname)->first();
+            $checkNewDepartment = $newDepartmentData->where('department', $departname)->first();
+
+            if (!empty($checkDepartment)) {
+                $departmentId = $checkDepartment->department_id;
+            } else if (!empty($checkNewDepartment)) {
+                $departmentId = $checkNewDepartment['id'];
+            } else {
+                if (!empty($departname)) {
+                    // Insert new department
+                    $this->db->insert('department', ['department_name' => $departname]);
+                    $departmentId = $this->db->insert_id();
+                    $departData['id'] = $departmentId;
+                    $departData['department'] = $departname;
+                    $newDepartmentData->push($departData);
+                }
+            }
+            // ==================== END DEPARTMENT =====================
+            // ==================== MEASUREMENT UNIT ===================
+            $checkMeasureUnit = $oldMeasureUnitData->where('code', $unitname)->first();
+            $checkNewMeasureUnit = $newMeasureUnitData->where('unit', $unitname)->first();
+
+            if (!empty($checkMeasureUnit)) {
+                $measuringUnitId = $checkMeasureUnit->id;
+            } else if (!empty($checkNewMeasureUnit)) {
+                $measuringUnitId = $checkMeasureUnit['id'];
+            } else {
+                if (!empty($checkNewMeasureUnit)) {
+                    // Insert new mou
+                    $this->db->insert('measuring_units', ['code' => $unitname]);
+                    $measuringUnitId = $this->db->insert_id();
+                    $measureData['id'] = $measuringUnitId;
+                    $measureData['unit'] = $unitname;
+                    $newDepartmentData->push($measureData);
+                }
+            }
+            // ==================== END MEASUREMENT UNIT =====================
+            // Custom fields - from column 26, 27, 28, 29 & 30 
+            $custom_labels = [
+                $key->custom_label1 ?? '',
+                $key->custom_label2 ?? '',
+                $key->custom_label3 ?? '',
+                $key->custom_label4 ?? '',
+                $key->custom_label5 ?? '',
+            ];
+            $custom_values = [
+                $key->custom_value1 ?? '',
+                $key->custom_value2 ?? '',
+                $key->custom_value3 ?? '',
+                $key->custom_value4 ?? '',
+                $key->custom_value5 ?? ''
+            ];
+            $custom_inputs = [];
+            foreach ($custom_labels as $index => $label) {
+                $value = $custom_values[$index] ?? '';
+                if (!empty($label) && !empty($value)) {
+                    $custom_inputs[$label] = $value;
+                }
+            }
+            // Now encode into JSON
+            $custom_inputs_json = json_encode($custom_inputs, JSON_UNESCAPED_UNICODE);
+
+            $prouctData['category_id'] = $catId;
+            $prouctData['sub_category_id'] = $subcatId;
+            $prouctData['department_id'] = $departmentId;
+            $prouctData['product_barcode'] = $key->product_barcode;
+            $prouctData['project_name'] = $key->project_name;
+            $prouctData['warehouse_id'] = $key->warehouse_id;
+            $prouctData['description'] = $key->description;
+            $prouctData['qty'] = $key->qty;
+            $prouctData['pallet'] =  $key->pallet;
+            $prouctData['asset_location'] = $key->asset_location;
+            $prouctData['asset_own_by'] = $key->asset_own_by;
+            $prouctData['ownership_current_custodian'] =  $key->ownership;
+            $prouctData['shipper'] = $key->shipper;
+            $prouctData['inbound_wh_ups_date'] = $key->inbound_wh_ups_date;
+            $prouctData['inbound_trailer_trip_no'] = $key->inbound_trailer_trip_no;
+            $prouctData['trip_day'] = $key->trip_day;
+            $prouctData['awb_no'] = $key->awb_no;
+            $prouctData['product_unit'] = $measuringUnitId;
+            $prouctData['item_condition'] = $key->item_condition;
+            $prouctData['po_no'] = $key->po_no;
+            $prouctData['original_delivery_date'] = $key->original_delivery_date;
+            $prouctData['ups_cost_estimation_sar'] = $key->ups_cost_estimation_sar;
+            $prouctData['client_cost_estimation_sar'] = $key->customer_cost_estimation_sar;
+            $prouctData['sku_part_number'] = !empty($key->sku_part_number) ? $key->sku_part_number : generateShortCode($key->description);
+            $prouctData['sqm'] = $key->sqm_m;
+            $prouctData['client_id'] = $key->client_id ?? 0;
+            $prouctData['created_at'] = date('Y-m-d m:i:s');
+            $prouctData['custom_inputs'] = $custom_inputs_json;
+            $prouctData['remark'] = $key->remark;
+            $prouctData['product_picture'] = $key->product_picture;
+            $prouctData['length_m'] = $key->length_m;
+            $prouctData['width_cm'] = $key->width_cm;
+            $prouctData['is_latest'] = 1;
+
+            array_push($updatedData, $prouctData);
+            array_push($tempCsvTblId, $key->id);
+        }
+
+        if (!empty($updatedData)) {
+
+            error_reporting(0);
+            $this->db->insert_batch('products', $updatedData);
+
+            if (!empty($tempCsvTblId)) {
+                $this->db->where_in('id', $tempCsvTblId);
+                $this->db->update('products_csv', ['is_moved' => 1]);
+            }
+
+            $chunks = array_chunk($tempCsvTblId, 1000); // 1000 IDs per query
+
+            foreach ($chunks as $batch) {
+                $this->db->where_in('id', $batch);
+                $this->db->update('products_csv', ['is_moved' => 1]);
+            }
+        }
+
+        // Push to queue table
+        $this->db->insert('job_queue', [
+            'job_type' => 'process_products_after_csv',
+            'payload' => json_encode(['warehouse_id' => $this->session->userdata('warehouseid')]),
+            'status' => 'pending',
+            'created_at' => date('Y-m-d H:i:s')
+        ]);
+
+        // Run background process
+        // local command
+        // $phpPath = 'C:\xampp\php\php.exe'; // Path to your PHP executable
+        // $cmd = "start /B {$phpPath} " . FCPATH . "index.php ProductQueueWorker run";
+        // pclose(popen($cmd, "r"));
+
+        // server command for live
+        $cmd = 'php ' . FCPATH . 'index.php ProductQueueWorker run > /dev/null 2>&1 &';
+        exec($cmd);
+ 
+        redirect('https://' . $_SERVER['HTTP_HOST'] . '/products');
+    }
+  
+    public function uploadZipFile()
+    {
+        $upload_path = FCPATH . 'uploads/temp/';
+
+        // Create the upload directory if it doesn't exist
+        if (!is_dir($upload_path)) {
+            mkdir($upload_path, 0777, true);
+        }
+
+        // Check if file uploaded
+        if (!isset($_FILES['zip_file']) || $_FILES['zip_file']['error'] !== UPLOAD_ERR_OK) {
+            echo 'Error uploading file.';
+            return;
+        }
+
+        // Validate file type
+        $file_info = pathinfo($_FILES['zip_file']['name']);
+        if (strtolower($file_info['extension']) !== 'zip') {
+            echo 'Only ZIP files are allowed.';
+            return;
+        }
+
+        // Sanitize original file name (to prevent directory traversal, etc.)
+        $original_filename = basename($_FILES['zip_file']['name']);
+        $destination = $upload_path . $original_filename;
+
+        // OPTIONAL: If file with same name exists, reject or overwrite
+        if (file_exists($destination)) {
+            echo 'File with the same name already exists.';
+            return;
+        }
+
+        // Move file with original name
+        if (!move_uploaded_file($_FILES['zip_file']['tmp_name'], $destination)) {
+            echo 'Failed to move uploaded file.';
+            return;
+        }
+
+        // Save to queue
+        $this->db->insert('zip_queue', [
+            'zip_path'          => $destination,
+            'original_filename' => $original_filename,
+            'status'            => 'pending',
+            'created_at'        => date('Y-m-d H:i:s')
+        ]);
+
+        $this->processZipQueue();
+    }
+
+    public function processZipQueue()
+    {
+        $zips = $this->db->where('status', 'pending')->get('zip_queue')->result();
+
+        foreach ($zips as $zip) {
+            $this->db->where('id', $zip->id)->update('zip_queue', ['status' => 'processing']);
+
+            $extract_to = './uploads/extracted/' . basename($zip->zip_path, '.zip') . '/';
+
+            if (!is_dir($extract_to)) {
+                mkdir($extract_to, 0777, true);
+            }
+
+            $zipArchive = new ZipArchive();
+            if ($zipArchive->open($zip->zip_path)) {
+
+                $zipArchive->extractTo($extract_to);
+                $zipArchive->close();
+
+                // Delete the original ZIP file after extraction
+                if (file_exists($zip->zip_path)) {
+                    unlink($zip->zip_path);
+                }
+
+                // Scan for image files and queue them
+                $files = glob($extract_to . '*.{jpg,jpeg,png,gif}', GLOB_BRACE);
+                foreach ($files as $file) {
+                    $this->db->insert('image_queue', [
+                        'file_path' => $file,
+                        'original_name' => basename($file),
+                        'status' => 'pending'
+                    ]);
+                }
+
+                $this->db->where('id', $zip->id)->update('zip_queue', ['status' => 'done']);
+            } else {
+                $this->db->where('id', $zip->id)->update('zip_queue', ['status' => 'failed']);
+            }
+            $this->uploadImagesToGCP();
+        }
+    }
+
+    public function uploadImagesToGCP()
+    {
+        $storage = new StorageClient();
+        $batchSize = 10000; // number of images per batch
+        while (true) {
+            // Fetch batch of pending images
+            $images = $this->db->where('status', 'pending')->limit($batchSize)->get('image_queue')->result();
+
+            if (empty($images)) {
+                break; // no more pending images
+            }
+
+            foreach ($images as $image) {
+                // Mark as processing to avoid reprocessing
+                $this->db->where('id', $image->id)->update('image_queue', ['status' => 'processing']);
+                try {
+
+                    $bucketName = $this->config->item('gcp_bucket_name');
+                    $bucket = $storage->bucket($bucketName);     // Select the bucket
+
+                    $object =  $bucket->upload(
+                        fopen($image->file_path, 'r'),
+                        ['name' => 'uploads/products/' . basename($image->file_path)]
+                    );
+
+                    // Make the file publicly accessible (optional)
+                    $object->update(['acl' => []], []);
+
+                    // Mark as done
+                    $this->db->where('id', $image->id)->update('image_queue', ['status' => 'done']);
+
+                    $fileInfo = pathinfo($image->file_path);
+                    $imageData[] = [
+                        'image_name'      => $fileInfo['filename'],
+                        'image_extension' => $fileInfo['extension']
+                    ];
+
+                    if (!empty($imageData)) {
+                        $this->db->insert_batch('product_images', $imageData);
+                    }
+
+                    @unlink($image->file_path); // delete file after successful upload
+
+                    // delete Marked as done images
+                    $this->db->where(['status' => 'done', 'id' => (int)$image->id])->delete('image_queue');
+                } catch (Exception $e) {
+                    // Mark as failed
+                    $this->db->where('id', $image->id)->update('image_queue', [
+                        'status' => 'failed',
+                        'error_message' => $e->getMessage()
+                    ]);
+                }
+            }
+        }
+    }
+
+    public function ajaxProductImgUploadZip()
+    {
+        if (isset($_FILES['zip_file']) && is_uploaded_file($_FILES['zip_file']['tmp_name'])) {
+            $upload_path = FCPATH . 'uploads/temp/';
+
+            if (!is_dir($upload_path)) {
+                mkdir($upload_path, 0777, true);
+            }
+
+            // Check if file uploaded
+            if (!isset($_FILES['zip_file']) || $_FILES['zip_file']['error'] !== UPLOAD_ERR_OK) {
+                echo 'Error uploading file.';
+                return;
+            }
+
+            $file_info = pathinfo($_FILES['zip_file']['name']);
+            if (strtolower($file_info['extension']) !== 'zip') {
+                echo 'Only ZIP files are allowed.';
+                return;
+            }
+
+            // Sanitize original file name (to prevent directory traversal, etc.)
+            $original_filename = basename($_FILES['zip_file']['name']);
+            $destination = $upload_path . $original_filename;
+
+            if (!move_uploaded_file($_FILES['zip_file']['tmp_name'], $destination)) {
+                echo 'Failed to move uploaded file.';
+                return;
+            }
+
+            // Save to queue
+            $this->db->insert('zip_queue', [
+                'zip_path'          => $destination,
+                'original_filename' => $original_filename,
+                'status'            => 'pending',
+                'created_at'        => date('Y-m-d H:i:s')
+            ]);
+
+            // Run background process // server command
+            $cmd = 'php ' . FCPATH . 'index.php queueWorker run > /dev/null 2>&1 &';
+            exec($cmd);
+
+            //local command
+            // $phpPath = 'C:\xampp\php\php.exe'; // Path to your PHP executable
+            // $cmd = "start /B {$phpPath} " . FCPATH . "index.php queueWorker run";
+            // pclose(popen($cmd, "r"));
+        }
+    }
+
+    public function ajaxProductImgUpload()
+    {
+        // Check for uploaded files
+        if (empty($_FILES['productFile']['name'][0])) {
+            return $this->sendJsonResponse(false, 'No files uploaded', 400);
+        }
+
+        // Get server upload limits
+        $maxUploadSize = min(
+            $this->getBytes(ini_get('upload_max_filesize')),
+            $this->getBytes(ini_get('post_max_size'))
+        );
+
+        $allowed_types = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'PNG', 'JPEG', 'JPG', 'WEBP', 'GIF'];
+
+        $this->db->trans_start();
+        $imageData = [];
+        $uploaded_files = [];
+        $errors = [];
+
+        foreach ($_FILES['productFile']['name'] as $key => $originalName) {
+            $tmpName = $_FILES['productFile']['tmp_name'][$key];
+            $error = $_FILES['productFile']['error'][$key];
+            $size = $_FILES['productFile']['size'][$key];
+
+            // Basic error checking
+            if ($error !== UPLOAD_ERR_OK) {
+                $errors[] = $this->fileUploadError($error);
+                continue;
+            }
+
+            // Check against server limits
+            if ($size > $maxUploadSize) {
+                $errors[] = "File exceeds server upload limit";
+                continue;
+            }
+
+            $fileInfo = pathinfo($originalName);
+            $extension = strtolower($fileInfo['extension'] ?? '');
+
+            if (!in_array($extension, $allowed_types)) {
+                $errors[] = "Invalid file type";
+                continue;
+            }
+
+            $newFilename = $originalName;
+            $gcpPath = 'uploads/products/' . $newFilename;
+
+            try {
+
+                $uploadResult = upload_to_gcp($tmpName, $gcpPath);
+
+                if (!$uploadResult) {
+                    $errors[] = "GCP upload failed";
+                    continue;
+                }
+
+                $fileInfo = pathinfo($originalName);
+                $imageData[] = [
+                    'image_name'      => $fileInfo['filename'],
+                    'image_extension' => $fileInfo['extension']
+                ];
+
+                $uploaded_files[] = $originalName;
+            } catch (Exception $e) {
+                $errors[] = $e->getMessage();
+            }
+        }
+
+        if (!empty($imageData)) {
+            $this->db->insert_batch('product_images', $imageData);
+        }
+
+        $this->db->trans_complete();
+
+        return $this->sendJsonResponse(
+            $this->db->trans_status(),
+            $this->db->trans_status() ? 'Upload complete' : 'Database error',
+            $this->db->trans_status() ? 200 : 500,
+            [
+                'uploaded' => $uploaded_files,
+                'errors' => $errors,
+                'total_size' => array_sum(array_column($imageData, 'file_size'))
+            ]
+        );
+    }
+
+    // Convert PHP size string to bytes
+    private function getBytes($sizeStr)
+    {
+        $unit = strtolower(substr($sizeStr, -1));
+        $size = (int)$sizeStr;
+
+        switch ($unit) {
+            case 'g':
+                return $size * 1024 * 1024 * 1024;
+            case 'm':
+                return $size * 1024 * 1024;
+            case 'k':
+                return $size * 1024;
+            default:
+                return $size;
+        }
+    }
+
+    // Helper for JSON responses
+    private function sendJsonResponse($success, $message, $status = 200, $extra = [])
+    {
+        $response = array_merge([
+            'success' => $success,
+            'message' => $message
+        ], $extra);
+
+        return $this->output
+            ->set_content_type('application/json')
+            ->set_status_header($status)
+            ->set_output(json_encode($response));
+    }
+
+    public function deleteDuplicateCsvProducts($batchSize = 10000)
+    {
+        do {
+            $this->db->query("
+            DELETE FROM products_csv
+            WHERE id IN (
+                SELECT id FROM (
+                    SELECT pc.id
+                    FROM products_csv pc
+                    JOIN products p ON p.product_barcode = pc.product_barcode
+                    ORDER BY pc.id
+                    LIMIT {$batchSize}
+                ) AS t
+            )
+        ");
+
+            $affected = $this->db->affected_rows();
+            log_message('info', "Deleted {$affected} rows from products_csv");
+        } while ($affected > 0);
+    }
+}

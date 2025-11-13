@@ -1,0 +1,2 @@
+- remove the .select2 from ADD STOCK PAGE 
+- change the "index.html" link in the sidebar when clicking on Logo 
